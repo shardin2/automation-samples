@@ -1,0 +1,302 @@
+{
+  "name": "Gumroad Ping -> Airtable Sales Ledger",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gumroad-ping",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "3d1255f1-c044-5ad6-8d9d-06e87aabb2ee",
+      "name": "Gumroad Ping",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "webhookId": "636412cc-fa9a-53ff-97b2-8c86079137cd"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Node: \"Prep Signed Payload\" (Code, run once for all items)\n// Gumroad signs: HMAC-SHA256( secret, t + \".\" + rawBody ). We must hash the RAW bytes,\n// not a re-encoded copy of the parsed form fields, so the Webhook node has rawBody enabled.\nconst item = $input.first();\nconst sigHeader = (item.json.headers && item.json.headers['x-gumroad-signature']) || '';\nconst parts = Object.fromEntries(\n  sigHeader.split(',').map(p => p.trim().split('=')).filter(a => a.length >= 2).map(a => [a[0], a.slice(1).join('=')])\n);\nlet raw = '';\ntry {\n  const buf = await this.helpers.getBinaryDataBuffer(0, 'data');\n  raw = buf.toString('utf8');\n} catch (e) {\n  raw = '';\n}\nreturn [{\n  json: {\n    body: item.json.body || {},\n    receivedAt: new Date().toISOString(),\n    sigHeaderPresent: sigHeader !== '',\n    sigTimestamp: parts.t || '',\n    sigClaimed: parts.v1 || '',\n    rawBodyPresent: raw !== '',\n    signedString: (parts.t || '') + '.' + raw,\n  },\n}];\n"
+      },
+      "id": "17eafd29-70bc-57ce-9cd0-6f6a67b6b172",
+      "name": "Prep Signed Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.signedString }}",
+        "dataPropertyName": "computedSignature",
+        "secret": "REPLACE_WITH_GUMROAD_SIGNING_SECRET",
+        "encoding": "hex"
+      },
+      "id": "45a49e44-f485-531e-a4ac-3640f145ad64",
+      "name": "Compute HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        440,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Node: \"Verify & Normalize\" (Code, run once for all items)\n// Input: output of the Crypto HMAC node (property `computedSignature`) merged onto the prep fields.\n// Output: one flat record ready for Airtable, plus `valid` / `rejectReason`.\nconst REQUIRE_SIGNATURE = true;      // set false only while testing from curl\nconst MAX_SKEW_SECONDS = 300;        // Gumroad guidance: reject timestamps > 5 min off\n\nconst j = $input.first().json;\nconst b = j.body || {};\n\n// Constant-time string compare (no `crypto` import needed in the Code node sandbox).\nfunction safeEqual(a, c) {\n  if (typeof a !== 'string' || typeof c !== 'string' || a.length !== c.length) return false;\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ c.charCodeAt(i);\n  return diff === 0;\n}\n\nlet valid = true;\nlet rejectReason = '';\nlet signatureStatus = 'unsigned-accepted';\n\nif (j.sigHeaderPresent) {\n  const ts = /^\\d+$/.test(j.sigTimestamp) ? Number(j.sigTimestamp) : NaN;\n  const skew = Math.abs(Date.now() / 1000 - ts);\n  if (!j.rawBodyPresent) { valid = false; rejectReason = 'raw body unavailable; enable rawBody on the Webhook node'; signatureStatus = 'error'; }\n  else if (Number.isNaN(ts) || skew > MAX_SKEW_SECONDS) { valid = false; rejectReason = 'stale or malformed signature timestamp'; signatureStatus = 'stale'; }\n  else if (!safeEqual(String(j.computedSignature || ''), String(j.sigClaimed || ''))) { valid = false; rejectReason = 'bad signature'; signatureStatus = 'bad'; }\n  else { signatureStatus = 'verified'; }\n} else if (REQUIRE_SIGNATURE) {\n  valid = false; rejectReason = 'missing X-Gumroad-Signature header'; signatureStatus = 'missing';\n}\n\nif (valid && !b.sale_id) { valid = false; rejectReason = 'payload has no sale_id'; signatureStatus = signatureStatus + '+malformed'; }\n\nconst resource = String(b.resource_name || 'sale');\nconst toBool = v => String(v).toLowerCase() === 'true';\nconst cents = Number.parseInt(b.price, 10);\n\nreturn [{\n  json: {\n    valid,\n    rejectReason,\n    // Idempotency key. Gumroad delivers at-least-once and refunds reuse the sale_id,\n    // so the key is resource_name + sale_id (never sale_id alone, never the signature).\n    'Dedupe Key': `${resource}:${b.sale_id || 'unknown'}`,\n    'Event': resource,\n    'Sale ID': b.sale_id || '',\n    'Event Time': b.sale_timestamp || j.receivedAt,\n    'Product': b.product_name || '',\n    'Product ID': b.product_id || '',\n    'Buyer Email': b.email || '',\n    'Buyer Name': b.full_name || '',\n    // Gumroad sends USD cents regardless of listing currency.\n    'Amount USD': Number.isFinite(cents) ? cents / 100 : null,\n    'Listing Currency': b.currency || '',\n    'Offer Code': b.offer_code || '',\n    'Country': b.ip_country || '',\n    'License Key': b.license_key || '',\n    'Test': toBool(b.test),\n    'Refunded Flag': toBool(b.refunded),\n    'Retry Count': b.retry_count ? Number(b.retry_count) : 0,\n    'Signature': signatureStatus,\n    'Source': 'webhook',\n    'Received At': j.receivedAt,\n  },\n}];\n"
+      },
+      "id": "43cafd16-ebaf-54dd-baa3-f95603485375",
+      "name": "Verify & Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "95e4479a-7cad-53f8-9b32-d9b486582521",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0cceea1b-a07c-5358-9aad-36ed7eb4522a",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "base": {
+          "__rl": true,
+          "mode": "id",
+          "value": "appREPLACEWITHBAS"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Sales Ledger"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Dedupe Key": "={{ $json['Dedupe Key'] }}",
+            "Event": "={{ $json['Event'] }}",
+            "Sale ID": "={{ $json['Sale ID'] }}",
+            "Event Time": "={{ $json['Event Time'] }}",
+            "Product": "={{ $json['Product'] }}",
+            "Product ID": "={{ $json['Product ID'] }}",
+            "Buyer Email": "={{ $json['Buyer Email'] }}",
+            "Buyer Name": "={{ $json['Buyer Name'] }}",
+            "Amount USD": "={{ $json['Amount USD'] }}",
+            "Listing Currency": "={{ $json['Listing Currency'] }}",
+            "Offer Code": "={{ $json['Offer Code'] }}",
+            "Country": "={{ $json['Country'] }}",
+            "License Key": "={{ $json['License Key'] }}",
+            "Test": "={{ $json['Test'] }}",
+            "Refunded Flag": "={{ $json['Refunded Flag'] }}",
+            "Retry Count": "={{ $json['Retry Count'] }}",
+            "Signature": "={{ $json['Signature'] }}",
+            "Source": "={{ $json['Source'] }}",
+            "Received At": "={{ $json['Received At'] }}"
+          },
+          "matchingColumns": [
+            "Dedupe Key"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "0b40ff1d-7c30-5b0e-b947-54b15387232e",
+      "name": "Upsert Ledger Row",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        1100,
+        100
+      ],
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "REPLACE",
+          "name": "Airtable Personal Access Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "#sales"
+        },
+        "text": "={{ ($('Verify & Normalize').item.json.Test ? '[TEST] ' : '') + ($('Verify & Normalize').item.json.Event === 'refund' ? ':money_with_wings: Refund' : ':moneybag: Sale') + ': ' + $('Verify & Normalize').item.json.Product + ' for $' + $('Verify & Normalize').item.json['Amount USD'] + ' (' + $('Verify & Normalize').item.json['Buyer Email'] + ')' }}",
+        "otherOptions": {}
+      },
+      "id": "87a806ef-3f7f-5bc5-a891-7e08eae80c3b",
+      "name": "Notify Sales Channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1320,
+        100
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE",
+          "name": "Slack"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'Rejected Gumroad ping: ' + $json.rejectReason }}"
+      },
+      "id": "13a67d67-8d90-575f-add5-bae37d5bf24d",
+      "name": "Reject Ping",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1100,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "content": "**What this does**\nGumroad Ping -> verify signature -> idempotent upsert into Airtable -> Slack alert.\n\n- Responds 200 immediately (Gumroad allows 5s).\n- Dedupes on `resource_name:sale_id` (at-least-once delivery; refunds reuse sale_id).\n- Bad/missing signature -> Reject Ping -> error workflow alerts you.\n- Nightly reconcile workflow backfills anything dropped.",
+        "height": 230,
+        "width": 520,
+        "color": 4
+      },
+      "id": "4a70f9b5-276c-52b4-ae34-12e76fa027a2",
+      "name": "Note **What this does**",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -80
+      ]
+    }
+  ],
+  "connections": {
+    "Gumroad Ping": {
+      "main": [
+        [
+          {
+            "node": "Prep Signed Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Signed Payload": {
+      "main": [
+        [
+          {
+            "node": "Compute HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute HMAC": {
+      "main": [
+        [
+          {
+            "node": "Verify & Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify & Normalize": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Upsert Ledger Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject Ping",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Ledger Row": {
+      "main": [
+        [
+          {
+            "node": "Notify Sales Channel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "active": false,
+  "pinData": {},
+  "tags": [],
+  "id": "5b2510cce2fb5e"
+}

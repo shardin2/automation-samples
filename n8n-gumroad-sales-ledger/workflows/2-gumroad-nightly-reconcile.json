@@ -1,0 +1,204 @@
+{
+  "name": "Gumroad Nightly Reconcile",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 3,
+              "triggerAtMinute": 15
+            }
+          ]
+        }
+      },
+      "id": "f9349928-e4b3-586b-b700-24cc916b179d",
+      "name": "Nightly 03:15",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.gumroad.com/v2/sales",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "after",
+              "value": "={{ $now.minus({days: 3}).toFormat('yyyy-MM-dd') }}"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "responseContainsNextURL",
+              "nextURL": "={{ $response.body.next_page_url ? 'https://api.gumroad.com' + $response.body.next_page_url : '' }}",
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.next_page_url }}",
+              "limitPagesFetched": true,
+              "maxRequests": 20
+            }
+          }
+        }
+      },
+      "id": "0e85fd81-e0f6-536c-b42d-c95e85cf14f6",
+      "name": "Fetch Last 3 Days of Sales",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "REPLACE",
+          "name": "Gumroad access_token (query param named access_token)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Node: \"Normalize API Sales\" (Code, run once for all items) in the nightly reconcile workflow.\n// Input: pages from GET https://api.gumroad.com/v2/sales (each item is one page: { sales: [...] }).\n// Output: one Airtable record per sale event; refunded sales also get a `refund:` row so the\n// ledger matches what the webhook workflow would have written.\nconst out = [];\nconst nowIso = new Date().toISOString();\nfor (const page of $input.all()) {\n  const sales = (page.json && page.json.sales) || [];\n  for (const s of sales) {\n    const id = s.sale_id || s.id;\n    if (!id) continue;\n    const cents = Number.parseInt(s.price, 10);\n    const base = {\n      'Sale ID': id,\n      'Product': s.product_name || '',\n      'Product ID': s.product_id || '',\n      'Buyer Email': s.email || '',\n      'Buyer Name': s.full_name || '',\n      'Amount USD': Number.isFinite(cents) ? cents / 100 : null,\n      'Listing Currency': s.currency || '',\n      'Offer Code': s.offer_code || '',\n      'Country': s.country || '',\n      'License Key': s.license_key || '',\n      'Test': false,\n      'Retry Count': 0,\n      'Signature': 'api',\n      'Source': 'reconcile',\n      'Received At': nowIso,\n    };\n    out.push({ json: { ...base, 'Dedupe Key': `sale:${id}`, 'Event': 'sale', 'Event Time': s.created_at || s.timestamp || nowIso, 'Refunded Flag': false } });\n    if (s.refunded === true || s.refunded === 'true') {\n      out.push({ json: { ...base, 'Dedupe Key': `refund:${id}`, 'Event': 'refund', 'Event Time': nowIso, 'Refunded Flag': true } });\n    }\n  }\n}\nreturn out;\n"
+      },
+      "id": "8eb93774-48be-556c-9c38-4f0149023013",
+      "name": "Normalize API Sales",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "base": {
+          "__rl": true,
+          "mode": "id",
+          "value": "appREPLACEWITHBAS"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Sales Ledger"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Dedupe Key": "={{ $json['Dedupe Key'] }}",
+            "Event": "={{ $json['Event'] }}",
+            "Sale ID": "={{ $json['Sale ID'] }}",
+            "Event Time": "={{ $json['Event Time'] }}",
+            "Product": "={{ $json['Product'] }}",
+            "Product ID": "={{ $json['Product ID'] }}",
+            "Buyer Email": "={{ $json['Buyer Email'] }}",
+            "Buyer Name": "={{ $json['Buyer Name'] }}",
+            "Amount USD": "={{ $json['Amount USD'] }}",
+            "Listing Currency": "={{ $json['Listing Currency'] }}",
+            "Offer Code": "={{ $json['Offer Code'] }}",
+            "Country": "={{ $json['Country'] }}",
+            "License Key": "={{ $json['License Key'] }}",
+            "Test": "={{ $json['Test'] }}",
+            "Refunded Flag": "={{ $json['Refunded Flag'] }}",
+            "Retry Count": "={{ $json['Retry Count'] }}",
+            "Signature": "={{ $json['Signature'] }}",
+            "Source": "={{ $json['Source'] }}",
+            "Received At": "={{ $json['Received At'] }}"
+          },
+          "matchingColumns": [
+            "Dedupe Key"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "474bdbe0-c097-59df-aff4-fde070577ca6",
+      "name": "Upsert Ledger Row",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        660,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "REPLACE",
+          "name": "Airtable Personal Access Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "**Safety net**\nGumroad can drop pings after retries run out. This re-reads the last 3 days from the API and upserts the same keys, so the ledger self-heals and double-delivery never creates duplicates.\n\nCredential: Header/Query Auth with query param `access_token` = your Gumroad application access token.",
+        "height": 200,
+        "width": 520,
+        "color": 4
+      },
+      "id": "3aa56b6b-7172-5a4d-960a-994efb03c3a4",
+      "name": "Note **Safety net**\nGum",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -60
+      ]
+    }
+  ],
+  "connections": {
+    "Nightly 03:15": {
+      "main": [
+        [
+          {
+            "node": "Fetch Last 3 Days of Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Last 3 Days of Sales": {
+      "main": [
+        [
+          {
+            "node": "Normalize API Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize API Sales": {
+      "main": [
+        [
+          {
+            "node": "Upsert Ledger Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {},
+  "tags": [],
+  "id": "92e79c05cd5c5b"
+}
